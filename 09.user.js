@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Farla 09 - Forecast Planner
 // @namespace    farla-office-scripts
-// @version      1.8.2
+// @version      1.8.3
 // @description  Adds full-unit, months-sold and days-since-last-sale filters, presets of every choice (with updating), a Columns menu and drag-to-resize columns that are remembered, and opens a product's details as a modal, in TradePeg's forecast planner.
-// @match        https://cdn-glb-iframe.tradepeg.com/reports/forecast-planner*
+// @match        https://farla2.cdn-glb-iframe.tradepeg.com/reports/forecast-planner*
 // @grant        none
 // @run-at       document-start
 // @updateURL    https://raw.githubusercontent.com/yitzi-farla/fm_scripts/main/09.user.js
