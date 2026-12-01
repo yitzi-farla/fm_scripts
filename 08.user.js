@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Farla 08 - Website Order Summary
 // @namespace    farla-office-scripts
-// @version      1.3.0
+// @version      1.4.0
 // @description  Turns the website's ORDER DATA notes on a TradePeg sales order into a summary box
 // @match        https://farla2.tradepeg.net/*
+// @match        https://farla2.cdn-glb-iframe.tradepeg.com/*
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/yitzi-farla/fm_scripts/main/08.user.js
 // @downloadURL  https://raw.githubusercontent.com/yitzi-farla/fm_scripts/main/08.user.js
@@ -19,6 +20,8 @@
 
   const BOX_ID = 'farla08-web-order';
   const PART_RE = /^\[(\d+)\/(\d+)\]\s?/;
+  const iframePage = location.hostname === 'farla2.cdn-glb-iframe.tradepeg.com';
+  const foldedIframeNotes = new Map();
   // TradePeg's dispatch mode codes, as the gateway sends them (sales-orders.mjs).
   const DISPATCH = {
     0: { label: 'Split', hint: '— send each part as it is ready', cls: 'split' },
@@ -37,6 +40,8 @@
 ${B}{margin-top:12px}
 ${B} .panel-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
 ${B} .panel-body{padding:0;font-size:12px;line-height:1.5;color:#0f172a;background:#fff}
+${B}.f8-iframe{min-width:0;margin:0;overflow:hidden;border:1px solid #cbd5e1;border-radius:6px}
+${B}.f8-iframe .panel-heading{padding:8px 12px;background:#f1f5f9;color:#0f172a;font-size:13px;font-weight:600;flex-wrap:wrap}
 ${B} .f8-pills{display:flex;gap:4px;flex-wrap:wrap}
 ${B} .f8-pill{font-size:10.5px;font-weight:600;border-radius:999px;padding:1px 8px;background:#e2e8f0;color:#334155;white-space:nowrap}
 ${B} .f8-pill.ok{background:#dcfce7;color:#166534}
@@ -82,12 +87,17 @@ ${B} details[open] summary{margin-bottom:6px}
 ${B} a{color:#0369a1}
 .farla08-folded{color:#64748b;font-style:italic;cursor:pointer}
 .farla08-folded:hover{color:#0f172a}
+button.farla08-folded{text-align:left;font-size:12px}
+.farla08-hidden-note{display:none!important}
+@media print{${B}.f8-iframe{display:none}}
 `;
     document.head.appendChild(css);
   }
 
   function isSalesOrderPage() {
-    return /\/doc\/so\/\d+/i.test(location.pathname);
+    return iframePage
+      ? /^\/sales\/\d+\/?$/.test(location.pathname)
+      : /\/doc\/so\/\d+(?:\/|$)/i.test(location.pathname);
   }
 
   // Note text without the "API  27/10/2026 18:17:25" header row.
@@ -102,6 +112,23 @@ ${B} a{color:#0369a1}
     const notes = areas.map((area) => ({ area, text: area.dataset.farla08Raw || noteText(area) }));
     notes.forEach((n) => { n.area.dataset.farla08Raw = n.text; });
     return notes;
+  }
+
+  function readIframeNotes() {
+    // The Add note button sits in the composer, directly inside the Notes body.
+    const body = document.querySelector('button[aria-label="Add note"]')?.parentElement?.parentElement;
+    if (!body) return { notes: [], body };
+
+    const notes = Array.from(body.querySelectorAll('div.whitespace-pre-wrap.break-words'), (area) => {
+      if (!area.querySelector('[data-user-id]')) return { area, text: area.textContent };
+      const copy = area.cloneNode(true);
+      copy.querySelectorAll('[data-user-id]').forEach((mention) => {
+        mention.replaceWith(`{{@${mention.dataset.userId}}}`);
+      });
+      return { area, text: copy.textContent };
+    });
+    if (body.parentElement.querySelector('[role="button"][title="Oldest first"]')) notes.reverse();
+    return { notes, body };
   }
 
   // Notes are newest first, so walk them oldest first and start a new group at each [1/n].
@@ -372,41 +399,80 @@ ${B} a{color:#0369a1}
     });
   }
 
-  // Under the Notes panel, inside the same column so it's the same width.
-  // Outside #notes-holder, which TradePeg refills on Refresh.
-  function placeBox(box) {
-    const notes = document.getElementById('notes-holder');
-    if (!notes) return false;
-    notes.after(box);
-    return true;
+  // Keep the React-rendered note text in place so TradePeg can reorder or update it.
+  function foldIframeNotes(notes) {
+    const wanted = new Set(notes.map(({ area }) => area));
+    for (const [area, toggle] of foldedIframeNotes) {
+      if (wanted.has(area) && toggle.parentElement === area.parentElement) continue;
+      area.classList.remove('farla08-hidden-note');
+      toggle.remove();
+      foldedIframeNotes.delete(area);
+    }
+    for (const { area, text } of notes) {
+      let toggle = foldedIframeNotes.get(area);
+      if (!toggle) {
+        toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'farla08-folded';
+        toggle.setAttribute('aria-expanded', 'false');
+        area.classList.add('farla08-hidden-note');
+        area.before(toggle);
+        foldedIframeNotes.set(area, toggle);
+        toggle.addEventListener('click', () => {
+          const expanded = toggle.getAttribute('aria-expanded') === 'true';
+          toggle.setAttribute('aria-expanded', String(!expanded));
+          area.classList.toggle('farla08-hidden-note', expanded);
+        });
+      }
+      const part = text.match(PART_RE);
+      const label = part ? `Order data part ${part[1]}/${part[2]}` : 'Order summary';
+      if (toggle.textContent !== label) toggle.textContent = label;
+    }
   }
 
   let lastKey = '';
   function run() {
     const existing = document.getElementById(BOX_ID);
-    if (!isSalesOrderPage()) { if (existing) existing.remove(); lastKey = ''; return; }
-    const notes = readNotes();
-    const found = findOrder(notes);
-    if (!found) { if (existing) existing.remove(); lastKey = ''; return; }
+    let body;
+    let notes = [];
+    if (isSalesOrderPage()) {
+      ({ notes, body } = iframePage
+        ? readIframeNotes()
+        : { notes: readNotes(), body: document.getElementById('notes-holder') });
+    }
+    let found = body && findOrder(notes);
+    if (iframePage && notes.length > 1 && (!found || found.error)) {
+      // Notes created at the same time can keep the same order in both UI sort modes.
+      const reversed = findOrder(notes.slice().reverse());
+      if (reversed?.data) found = reversed;
+    }
+    if (!found) {
+      if (existing) existing.remove();
+      if (iframePage) foldIframeNotes([]);
+      lastKey = '';
+      return;
+    }
 
     const summary = found.data ? findSummaryNote(notes, found.data.web_reference) : null;
     const toFold = summary ? found.notes.concat(summary) : found.notes;
-    const key = location.pathname + '|' + toFold.map((n) => n.text).join('');
-    if (existing && key === lastKey && existing.isConnected) { foldNotes(toFold); return; }
-
+    const key = JSON.stringify([location.pathname, toFold.map((n) => n.text)]);
     addStyle();
+    if (iframePage) foldIframeNotes(found.error ? [] : toFold);
+    else if (!found.error) foldNotes(toFold);
+    const placed = iframePage ? existing?.parentElement === body : existing?.previousElementSibling === body;
+    if (placed && key === lastKey) return;
+
     const box = existing || document.createElement('div');
     box.id = BOX_ID;
-    // TradePeg's own panel classes, so it lines up with the Notes panel above.
-    box.className = 'panel panel-default fluid no-print';
+    box.className = iframePage ? 'f8-iframe' : 'panel panel-default fluid no-print';
     const out = found.error
       ? { pills: '', body: `<div class="f8-sec f8-m">${esc(found.error)}</div>` }
       : render(found.data, summary);
     box.innerHTML = `<div class="panel-heading">Website order<div class="f8-pills">${out.pills}</div></div>
       <div class="panel-body">${out.body}</div>`;
-    if (!existing && !placeBox(box)) return;
+    if (iframePage) body.prepend(box);
+    else body.after(box);
     lastKey = key;
-    if (!found.error) foldNotes(toFold);
   }
 
   document.addEventListener('click', (e) => {
@@ -424,6 +490,12 @@ ${B} a{color:#0369a1}
     if (muts.every((m) => m.target.closest && m.target.closest('#' + BOX_ID))) return;
     clearTimeout(timer);
     timer = setTimeout(run, 250);
-  }).observe(document.documentElement, { childList: true, subtree: true });
+  }).observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    characterData: iframePage,
+    attributes: iframePage,
+    attributeFilter: iframePage ? ['title'] : undefined,
+  });
   run();
 })();
